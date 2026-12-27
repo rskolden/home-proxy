@@ -143,3 +143,7 @@ Run the second one once so the page gets the current value. Then open `https://<
 ```bash
 python -m unittest -v
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
