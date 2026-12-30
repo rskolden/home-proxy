@@ -18,7 +18,7 @@ phone ──HTTPS──► tunnel / reverse proxy ──► parking-proxy :8099 
 ghcr.io/rskolden/parking-proxy:latest
 ```
 
-Built for `linux/amd64` and `linux/arm64` on every push to `main`, and again every Monday for base image fixes. Version tags (`v1.2.3`) also publish `:1.2.3` and `:1.2`.
+Built for `linux/amd64` and `linux/arm64` and published only when something in it has changed: the program or the Dockerfile (on a push to `main`), or the Python base image (checked every Monday). Version tags (`v1.2.3`) also publish `:1.2.3` and `:1.2`.
 
 ## Settings
 
