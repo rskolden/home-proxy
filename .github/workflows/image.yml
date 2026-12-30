@@ -1,6 +1,6 @@
 # Tests, then builds the image and publishes it to ghcr.io/rskolden/parking-proxy.
 #   push to main   -> :latest and :sha-<commit>, if the program or Dockerfile changed
-#   every Monday   -> the same, if there is a new Python base image
+#   every Saturday -> the same, if there is a new Python base image
 #   tag v1.2.3     -> :1.2.3 and :1.2, always
 #   run by hand    -> :latest and :sha-<commit>, always
 # "Changed" = scripts/fingerprint.sh differs from the label on the published :latest. Without this,
@@ -13,7 +13,7 @@ on:
     tags: ["v*"]
   pull_request:
   schedule:
-    - cron: "17 3 * * 1"
+    - cron: "17 3 * * 6"
   workflow_dispatch:
 
 permissions:
