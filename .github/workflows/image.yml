@@ -1,4 +1,4 @@
-# Tests, then builds the image and publishes it to ghcr.io/rskolden/parking-proxy.
+# Tests, then builds the image and publishes it to ghcr.io/rskolden/home-proxy.
 #   push to main   -> :latest and :sha-<commit>, if the program or Dockerfile changed
 #   every Saturday -> the same, if there is a new Python base image
 #   tag v1.2.3     -> :1.2.3 and :1.2, always
@@ -45,12 +45,12 @@ jobs:
       - id: check
         name: Is there anything new to publish?
         env:
-          IMAGE: ghcr.io/${{ github.repository }}:latest
+          IMAGE: ghcr.io/${{ github.repository_owner }}/home-proxy:latest
           ALWAYS: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
         run: |
           new=$(scripts/fingerprint.sh)
           old=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' |
-            jq -r '."linux/amd64".config.Labels["parking-proxy.fingerprint"] // "none"') || old=none
+            jq -r '."linux/amd64".config.Labels["home-proxy.fingerprint"] // "none"') || old=none
           if [ "$ALWAYS" = true ] || [ "$new" != "$old" ]; then publish=true; else publish=false; fi
           echo "fingerprint=$new" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
@@ -61,10 +61,10 @@ jobs:
         if: steps.check.outputs.publish == 'true'
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository_owner }}/home-proxy
           flavor: latest=false
           labels: |
-            parking-proxy.fingerprint=${{ steps.check.outputs.fingerprint }}
+            home-proxy.fingerprint=${{ steps.check.outputs.fingerprint }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}

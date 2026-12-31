@@ -9,4 +9,4 @@ manifests=$(docker buildx imagetools inspect "$base" --raw |
   jq -er '[.manifests[] | select(.platform.os == "linux" and (.platform.architecture == "amd64" or .platform.architecture == "arm64")) | .digest]
           | if length == 2 then sort[] else error("expected one amd64 and one arm64 base image") end')
 
-{ sha256sum Dockerfile parking_proxy.py; echo "$manifests"; } | sha256sum | cut -d' ' -f1
+{ sha256sum Dockerfile home_proxy.py; echo "$manifests"; } | sha256sum | cut -d' ' -f1

@@ -1,10 +1,11 @@
-"""Tests for parking_proxy.py. Run: python -m unittest -v"""
+"""Tests for home_proxy.py. Run: python -m unittest -v"""
 import importlib
 import json
 import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -17,7 +18,7 @@ PUSH_KEY = "p" * 32
 
 
 def load(**env):
-    """Import parking_proxy with these environment variables (it reads them at import)."""
+    """Import home_proxy with these environment variables (it reads them at import)."""
     base = {
         "HA_URL": "http://127.0.0.1:9",
         "HA_WEBHOOK_ID": "test-webhook",
@@ -33,9 +34,9 @@ def load(**env):
             os.environ.pop(key, None)
         else:
             os.environ[key] = value
-    if "parking_proxy" in sys.modules:
-        return importlib.reload(sys.modules["parking_proxy"])
-    return importlib.import_module("parking_proxy")
+    if "home_proxy" in sys.modules:
+        return importlib.reload(sys.modules["home_proxy"])
+    return importlib.import_module("home_proxy")
 
 
 class FakeHA(BaseHTTPRequestHandler):
@@ -81,7 +82,7 @@ class Formatting(unittest.TestCase):
         self.assertEqual(pp.format_ago(self.NOW - 30, self.NOW), "just now")
         self.assertEqual(pp.format_ago(self.NOW - 86400, self.NOW), "1 day ago")
         self.assertEqual(pp.format_ago(self.NOW - 3 * 86400, self.NOW), "3 days ago")
-        self.assertEqual(pp.TITLE, "Parking")
+        self.assertEqual(pp.TITLE, "Home")
 
     def test_swedish(self):
         pp = load(LANGUAGE="sv")
@@ -89,7 +90,7 @@ class Formatting(unittest.TestCase):
         self.assertEqual(pp.format_changed(self.NOW - 3 * 86400, self.NOW), "sön 21 dec 11:00")
         self.assertEqual(pp.format_ago(self.NOW - 7200, self.NOW), "2 h sedan")
         self.assertEqual(pp.format_ago(self.NOW - 2 * 86400, self.NOW), "2 dagar sedan")
-        self.assertEqual(pp.TITLE, "Parkering")
+        self.assertEqual(pp.TITLE, "Hem")
 
     def test_summer_time(self):
         pp = load(TZ="Europe/Stockholm")
@@ -155,6 +156,55 @@ class Servers(unittest.TestCase):
         self.assertIsInstance(state["changed"], int)
         with open(self.pp.STATE_FILE, encoding="utf-8") as f:
             self.assertEqual(json.load(f)["state"], "Work <b>")
+
+    def push_coffee(self, coffee):
+        body = json.dumps({"state": "Home", "options": ["Home"], "coffee": coffee}).encode()
+        return request(self.push_url, body, {"X-Push-Key": PUSH_KEY}, "POST")
+
+    def press(self, value):
+        return request(self.page + "coffee", f"coffee={value}".encode(), {"Content-Type": "application/x-www-form-urlencoded"}, "POST")
+
+    def test_no_coffee_section_without_coffee(self):
+        self.do_push("Home", ["Home"])
+        self.assertNotIn("Coffee", request(self.page)[1])
+        self.assertEqual(self.press("on")[0], 400)
+        self.assertEqual(FakeHA.calls, [])
+
+    def test_coffee_page(self):
+        self.push_coffee({"on": False, "until": None})
+        page = request(self.page)[1]
+        self.assertIn("Turn on", page)
+        self.assertIn('content="60;url=./"', page)
+        self.push_coffee({"on": True, "until": time.time() + 22.5 * 60})
+        page = request(self.page)[1]
+        self.assertIn("23 min left", page)
+        self.assertIn("Turn off", page)
+        self.push_coffee({"on": None, "until": None})
+        page = request(self.page)[1]
+        self.assertIn("Not reachable", page)
+        self.assertNotIn('name="coffee"', page)
+
+    def test_coffee_button_waits_for_home_assistant(self):
+        self.push_coffee({"on": False, "until": None})
+        timer = threading.Timer(0.3, self.push_coffee, [{"on": True, "until": time.time() + 1800}])
+        timer.start()
+        self.assertEqual(self.press("on")[0], 303)
+        timer.join()
+        self.assertEqual(FakeHA.calls, [("/api/webhook/test-webhook", {"coffee": "on"})])
+        self.assertIn("30 min left", request(self.page)[1])
+
+    def test_coffee_not_confirmed(self):
+        self.pp.COFFEE_WAIT = 0.1
+        self.push_coffee({"on": False, "until": None})
+        code, page = self.press("on")
+        self.assertEqual(code, 202)
+        self.assertIn("answered yet", page)
+        self.assertIn("Turn on", page)
+
+    def test_bad_coffee_value_is_refused(self):
+        self.push_coffee({"on": False, "until": None})
+        self.assertEqual(self.press("toggle")[0], 400)
+        self.assertEqual(FakeHA.calls, [])
 
     def test_unknown_option_is_refused(self):
         self.do_push("Home", ["Home"])

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Public mini page for reading and changing one Home Assistant input_select (for example the car's parking place).
+"""Public mini page for the car's parking place (a Home Assistant input_select) and the coffee maker (a switch with a timer).
 
 Two listeners:
   PUBLIC_BIND (default 127.0.0.1:8099) - the only thing your tunnel/reverse proxy
       should point at. Everything lives under /<ACCESS_KEY>/; any other path is 404.
         GET  /<key>/        HTML page with one button per location
-        GET  /<key>/state   {"state": "...", "options": [...], "previous": ..., "changed": ...}
+        GET  /<key>/state   {"state": "...", "options": [...], "previous": ..., "changed": ..., "coffee": ...}
         POST /<key>/set     form field or JSON "option" -> Home Assistant webhook
+        POST /<key>/coffee  form field or JSON "coffee" ("on" or "off") -> Home Assistant webhook
   PUSH_BIND (default 0.0.0.0:8098) - LAN only. Home Assistant pushes the current
       state here (POST /push with header X-Push-Key), so this service never holds
       a Home Assistant token.
@@ -14,11 +15,16 @@ Two listeners:
 The proxy remembers when the value last changed (unix time, "changed") and what it
 was before ("previous"), and shows both on the page.
 
+The coffee maker is optional: it shows only if the pushes have "coffee". Home Assistant
+sends when the timer ends, so the time left is worked out here without asking it. The
+page reloads itself every minute.
+
 Standard library only. Configuration comes from environment variables, see README.md.
 """
 import datetime
 import html
 import json
+import math
 import os
 import secrets
 import sys
@@ -34,7 +40,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 def env(name, default=None):
     value = os.environ.get(name, default)
     if value is None or value == "":
-        sys.exit(f"parking-proxy: missing environment variable {name}")
+        sys.exit(f"home-proxy: missing environment variable {name}")
     return value
 
 
@@ -44,12 +50,22 @@ ACCESS_KEY = env("ACCESS_KEY")
 PUSH_KEY = env("PUSH_KEY")
 PUBLIC_BIND = env("PUBLIC_BIND", "127.0.0.1:8099")
 PUSH_BIND = env("PUSH_BIND", "0.0.0.0:8098")
-STATE_FILE = env("STATE_FILE", "/var/lib/parking-proxy/state.json")
+STATE_FILE = env("STATE_FILE", "/var/lib/home-proxy/state.json")
 LANGUAGE = os.environ.get("LANGUAGE", "en").split(":")[0].split("_")[0].lower()
 
 TEXTS = {
     "en": {
-        "title": "Parking",
+        "title": "Home",
+        "parking": "Parking",
+        "coffee": "Coffee",
+        "on": "On",
+        "off": "Off",
+        "turn_on": "Turn on",
+        "turn_off": "Turn off",
+        "minutes_left": "{} min left",
+        "off_at": "off at {}",
+        "unreachable": "Not reachable",
+        "no_answer": "The coffee maker hasn't answered yet.",
         "changed": "Changed",
         "previous": "Previous",
         "unknown": "Unknown",
@@ -67,7 +83,17 @@ TEXTS = {
         "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     },
     "sv": {
-        "title": "Parkering",
+        "title": "Hem",
+        "parking": "Parkering",
+        "coffee": "Kaffe",
+        "on": "På",
+        "off": "Av",
+        "turn_on": "Sätt på",
+        "turn_off": "Stäng av",
+        "minutes_left": "{} min kvar",
+        "off_at": "stängs av {}",
+        "unreachable": "Kan inte nås",
+        "no_answer": "Kaffebryggaren har inte svarat än.",
         "changed": "Ändrad",
         "previous": "Förra",
         "unknown": "Okänd",
@@ -86,23 +112,40 @@ TEXTS = {
     },
 }
 if LANGUAGE not in TEXTS:
-    sys.exit(f"parking-proxy: LANGUAGE must be one of {', '.join(sorted(TEXTS))}, not {LANGUAGE}")
+    sys.exit(f"home-proxy: LANGUAGE must be one of {', '.join(sorted(TEXTS))}, not {LANGUAGE}")
 T = TEXTS[LANGUAGE]
 TITLE = os.environ.get("PAGE_TITLE") or T["title"]
 try:
     ZONE = ZoneInfo(os.environ.get("TZ") or "UTC")
 except (ZoneInfoNotFoundError, ValueError):
-    sys.exit(f"parking-proxy: unknown time zone TZ={os.environ.get('TZ')}")
+    sys.exit(f"home-proxy: unknown time zone TZ={os.environ.get('TZ')}")
 
 for _name, _value in (("ACCESS_KEY", ACCESS_KEY), ("PUSH_KEY", PUSH_KEY)):
     if len(_value) < 24:
-        sys.exit(f"parking-proxy: {_name} must be at least 24 characters")
+        sys.exit(f"home-proxy: {_name} must be at least 24 characters")
 
 MAX_BODY = 8192
+REFRESH = 60  # seconds between the page's own reloads
+COFFEE_WAIT = 3  # seconds to wait for Home Assistant to confirm a coffee button
 
 # --------------------------------------------------------------------- state --
 
-_lock = threading.Lock()
+_lock = threading.Condition()  # notified on every push
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _clean_coffee(coffee):
+    """{"on": True/False/None (unreachable), "until": unix time or None}, or None without a coffee maker."""
+    if not isinstance(coffee, dict):
+        return None
+    on, until = coffee.get("on"), coffee.get("until")
+    return {
+        "on": on if isinstance(on, bool) else None,
+        "until": until if on is True and _number(until) and 0 < until < 2**32 else None,
+    }
 
 
 def _clean(data):
@@ -113,6 +156,7 @@ def _clean(data):
         "options": list(data.get("options") or []),
         "previous": previous if isinstance(previous, str) else None,
         "changed": changed if isinstance(changed, (int, float)) else None,
+        "coffee": _clean_coffee(data.get("coffee")),
     }
 
 
@@ -135,16 +179,22 @@ def get_state():
         return dict(_state, options=list(_state["options"]))
 
 
-def set_state(state, options=None):
+_KEEP = object()
+
+
+def set_state(state, options=None, coffee=_KEEP):
     global _state
     with _lock:
         new = dict(_state, state=state)
+        if coffee is not _KEEP:
+            new["coffee"] = _clean_coffee(coffee)
         if options is not None:
             new["options"] = list(options)
         if state != _state["state"]:
             new["previous"] = _state["state"]
             new["changed"] = int(time.time())
         _state = new
+        _lock.notify_all()
         directory = os.path.dirname(STATE_FILE)
         if directory:
             os.makedirs(directory, exist_ok=True)
@@ -152,6 +202,18 @@ def set_state(state, options=None):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(new, f, ensure_ascii=False)
         os.replace(tmp, STATE_FILE)
+
+
+def wait_for_coffee(on):
+    """Wait for a push that says the coffee maker is `on` (with its timer running), or not."""
+
+    def confirmed():
+        coffee = _state["coffee"]
+        return coffee and coffee["on"] is on and (not on or coffee["until"] is not None)
+
+    with _lock:
+        _lock.wait_for(confirmed, COFFEE_WAIT)
+        return bool(_state["coffee"]) and _state["coffee"]["on"] is on
 
 
 # ---------------------------------------------------------------------- time --
@@ -195,11 +257,11 @@ def format_ago(ts, now=None):
 # ------------------------------------------------------------ home assistant --
 
 
-def ha_select(option):
-    """Ask Home Assistant (via its local-only webhook) to select `option`."""
+def ha_call(payload):
+    """Send {"option": ...} or {"coffee": "on"/"off"} to Home Assistant's local-only webhook."""
     req = urllib.request.Request(
         f"{HA_URL}/api/webhook/{HA_WEBHOOK_ID}",
-        data=json.dumps({"option": option}).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -207,14 +269,14 @@ def ha_select(option):
         with urllib.request.urlopen(req, timeout=10) as resp:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, OSError) as exc:
-        sys.stderr.write(f"parking-proxy: webhook call failed: {exc}\n")
+        sys.stderr.write(f"home-proxy: webhook call failed: {exc}\n")
         return False
 
 
 # ---------------------------------------------------------------------- html --
-# Laid out to fit one screen without scrolling on a phone (iPhone 15, Galaxy S26):
-# the page is exactly one dynamic viewport tall and the buttons share what is left
-# in a two-column grid.
+# Fits one screen without scrolling on a phone (iPhone 15, Galaxy S26) with about 11 options:
+# low buttons in two columns. The reload is a meta refresh, so no script is needed; it goes to
+# "./" because an error page is shown at /<key>/set or /<key>/coffee.
 
 PAGE = """<!DOCTYPE html>
 <html lang="{lang}">
@@ -222,28 +284,26 @@ PAGE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
+<meta http-equiv="refresh" content="{refresh};url=./">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <title>{title}</title>
 <style>
   :root {{ color-scheme: light dark; --accent: #1e88e5; }}
   * {{ box-sizing: border-box; }}
-  html, body {{ height: 100%; }}
   body {{ font: 16px/1.25 system-ui, -apple-system, sans-serif; margin: 0 auto; max-width: 480px;
-         height: 100vh; height: 100dvh; max-height: 820px; display: flex; flex-direction: column;
          padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
                   max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }}
-  header {{ flex: none; margin-bottom: 10px; }}
-  h1 {{ font-size: .85rem; font-weight: 600; margin: 0; opacity: .6;
+  section + section {{ margin-top: 20px; padding-top: 16px; border-top: 1px solid rgba(127, 127, 127, .3); }}
+  h2 {{ font-size: .85rem; font-weight: 600; margin: 0; opacity: .6;
         text-transform: uppercase; letter-spacing: .04em; }}
-  .current {{ font-size: 1.6rem; font-weight: 700; margin: 2px 0 4px; }}
+  .current {{ font-size: 1.4rem; font-weight: 700; margin: 2px 0 4px; }}
   .meta {{ margin: 0; font-size: .9rem; opacity: .75; }}
   .meta b {{ font-weight: 600; }}
-  .msg {{ flex: none; padding: 8px 10px; border-radius: 8px; margin: 0 0 10px;
+  .msg {{ padding: 8px 10px; border-radius: 8px; margin: 0 0 10px;
           background: rgba(229, 57, 53, .15); }}
-  form {{ flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 1fr 1fr;
-          grid-auto-rows: minmax(0, 1fr); gap: 8px; }}
-  button {{ font: inherit; padding: 4px 8px; border-radius: 10px; min-height: 0;
+  form {{ display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; }}
+  button {{ font: inherit; font-size: .9rem; padding: 4px 8px; border-radius: 8px; min-height: 40px;
             border: 1px solid rgba(127, 127, 127, .35); background: transparent; color: inherit;
             overflow-wrap: anywhere; }}
   button:last-child:nth-child(odd) {{ grid-column: span 2; }}
@@ -251,15 +311,16 @@ PAGE = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header>
-<h1>{title}</h1>
+{msg}
+<section>
+<h2>{parking}</h2>
 <p class="current">{current}</p>
 {meta}
-</header>
-{msg}
 <form method="post" action="{action}">
 {buttons}
 </form>
+</section>
+{coffee}
 </body>
 </html>
 """
@@ -280,6 +341,37 @@ def render_meta(st):
     return '<p class="meta">{}</p>'.format("<br>".join(parts)) if parts else ""
 
 
+def format_left(until, now=None):
+    """'23 min left (off at 14:32)', or '' if the timer should have ended long ago."""
+    seconds = until - (now if now is not None else time.time())
+    if seconds < -120:
+        return ""
+    minutes = max(1, math.ceil(seconds / 60))
+    return "{} ({})".format(T["minutes_left"].format(minutes), T["off_at"].format(to_local(until).strftime("%H:%M")))
+
+
+def render_coffee(coffee):
+    if coffee is None:
+        return ""
+    on = coffee["on"]
+    status = T["unreachable"] if on is None else T["on"] if on else T["off"]
+    left = format_left(coffee["until"]) if coffee["until"] is not None else ""
+    form = ""
+    if on is not None:
+        form = '<form method="post" action="{}"><button name="coffee" value="{}"{}>{}</button></form>'.format(
+            html.escape(f"/{ACCESS_KEY}/coffee", quote=True),
+            "off" if on else "on",
+            ' class="cur"' if on else "",
+            html.escape(T["turn_off"] if on else T["turn_on"]),
+        )
+    return '<section>\n<h2>{}</h2>\n<p class="current">{}</p>\n{}\n{}\n</section>'.format(
+        html.escape(T["coffee"]),
+        html.escape(status),
+        f'<p class="meta">{html.escape(left)}</p>' if left else "",
+        form,
+    )
+
+
 def render_page(st, msg=""):
     cur = st["state"]
     buttons = "\n".join(
@@ -295,6 +387,9 @@ def render_page(st, msg=""):
     return PAGE.format(
         lang=LANGUAGE,
         title=html.escape(TITLE),
+        refresh=REFRESH,
+        parking=html.escape(T["parking"]),
+        coffee=render_coffee(st["coffee"]),
         current=html.escape(cur) if cur else html.escape(T["unknown"]),
         meta=render_meta(st),
         msg=f'<p class="msg">{html.escape(msg)}</p>' if msg else "",
@@ -307,7 +402,7 @@ def render_page(st, msg=""):
 
 
 class Base(BaseHTTPRequestHandler):
-    server_version = "parking"
+    server_version = "home"
     sys_version = ""
 
     def log_request(self, code="-", size="-"):
@@ -374,9 +469,10 @@ class Public(Base):
 
     def do_POST(self):
         sub = self._sub_path()
-        if sub != "set":
+        if sub not in ("set", "coffee"):
             return self.reply(404, b"Not found")
 
+        field = "option" if sub == "set" else "coffee"
         raw = self.read_body()
         if raw is None:
             return self.reply(413, b"Request too large")
@@ -385,11 +481,14 @@ class Public(Base):
         try:
             if wants_json:
                 data = json.loads(raw.decode("utf-8") or "{}")
-                option = data.get("option") if isinstance(data, dict) else None
+                option = data.get(field) if isinstance(data, dict) else None
             else:
-                option = urllib.parse.parse_qs(raw.decode("utf-8")).get("option", [None])[0]
+                option = urllib.parse.parse_qs(raw.decode("utf-8")).get(field, [None])[0]
         except (ValueError, UnicodeDecodeError):
             option = None
+
+        if sub == "coffee":
+            return self.coffee(option, wants_json)
 
         st = get_state()
         if not isinstance(option, str) or (st["options"] and option not in st["options"]):
@@ -397,7 +496,7 @@ class Public(Base):
                 return self.reply_json(400, {"ok": False, "error": "unknown option"})
             return self.reply(400, render_page(st, T["bad_option"]), "text/html; charset=utf-8")
 
-        if not ha_select(option):
+        if not ha_call({"option": option}):
             if wants_json:
                 return self.reply_json(502, {"ok": False, "error": "home assistant unreachable"})
             return self.reply(502, render_page(st, T["ha_down"]), "text/html; charset=utf-8")
@@ -406,6 +505,25 @@ class Public(Base):
         set_state(option)
         if wants_json:
             return self.reply_json(200, {"ok": True, "state": option})
+        return self.reply(303, extra={"Location": f"/{ACCESS_KEY}/"})
+
+
+    def coffee(self, value, wants_json):
+        """Turn the coffee maker on or off, and answer once Home Assistant has confirmed it."""
+
+        def answer(code, error, text):
+            if wants_json:
+                return self.reply_json(code, {"ok": False, "error": error})
+            return self.reply(code, render_page(get_state(), text), "text/html; charset=utf-8")
+
+        if value not in ("on", "off") or get_state()["coffee"] is None:
+            return answer(400, "unknown option", T["bad_option"])
+        if not ha_call({"coffee": value}):
+            return answer(502, "home assistant unreachable", T["ha_down"])
+        if not wait_for_coffee(value == "on"):
+            return answer(202, "not confirmed yet", T["no_answer"])
+        if wants_json:
+            return self.reply_json(200, {"ok": True, "coffee": get_state()["coffee"]})
         return self.reply(303, extra={"Location": f"/{ACCESS_KEY}/"})
 
 
@@ -427,7 +545,7 @@ class Push(Base):
         options = data.get("options") if isinstance(data, dict) else None
         if not isinstance(state, str) or not isinstance(options, list) or not all(isinstance(o, str) for o in options):
             return self.reply(400, b"Expected {\"state\": str, \"options\": [str]}")
-        set_state(state, options)
+        set_state(state, options, data.get("coffee"))
         return self.reply(204)
 
 
@@ -443,7 +561,7 @@ def main():
     public = make_server(PUBLIC_BIND, Public)
     push = make_server(PUSH_BIND, Push)
     threading.Thread(target=push.serve_forever, daemon=True).start()
-    sys.stderr.write(f"parking-proxy: public on {PUBLIC_BIND}, push on {PUSH_BIND}, language {LANGUAGE}, time zone {ZONE}\n")
+    sys.stderr.write(f"home-proxy: public on {PUBLIC_BIND}, push on {PUSH_BIND}, language {LANGUAGE}, time zone {ZONE}\n")
     try:
         public.serve_forever()
     except KeyboardInterrupt:
