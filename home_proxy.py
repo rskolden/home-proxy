@@ -64,7 +64,7 @@ TEXTS = {
         "turn_off": "Turn off",
         "minutes_left": "{} min left",
         "off_at": "off at {}",
-        "unreachable": "Not reachable",
+        "coffee_unknown": "State unknown",
         "no_answer": "The coffee maker hasn't answered yet.",
         "changed": "Changed",
         "previous": "Previous",
@@ -92,7 +92,7 @@ TEXTS = {
         "turn_off": "Stäng av",
         "minutes_left": "{} min kvar",
         "off_at": "stängs av {}",
-        "unreachable": "Kan inte nås",
+        "coffee_unknown": "Okänt läge",
         "no_answer": "Kaffebryggaren har inte svarat än.",
         "changed": "Ändrad",
         "previous": "Förra",
@@ -138,7 +138,7 @@ def _number(value):
 
 
 def _clean_coffee(coffee):
-    """{"on": True/False/None (unreachable), "until": unix time or None}, or None without a coffee maker."""
+    """{"on": True/False/None (unknown), "until": unix time or None}, or None without a coffee maker."""
     if not isinstance(coffee, dict):
         return None
     on, until = coffee.get("on"), coffee.get("until")
@@ -354,16 +354,17 @@ def render_coffee(coffee):
     if coffee is None:
         return ""
     on = coffee["on"]
-    status = T["unreachable"] if on is None else T["on"] if on else T["off"]
+    status = T["coffee_unknown"] if on is None else T["on"] if on else T["off"]
     left = format_left(coffee["until"]) if coffee["until"] is not None else ""
-    form = ""
-    if on is not None:
-        form = '<form method="post" action="{}"><button name="coffee" value="{}"{}>{}</button></form>'.format(
-            html.escape(f"/{ACCESS_KEY}/coffee", quote=True),
-            "off" if on else "on",
-            ' class="cur"' if on else "",
-            html.escape(T["turn_off"] if on else T["turn_on"]),
-        )
+    # Unknown is normal after Home Assistant restarts, until the switch reports: offer both.
+    choices = ["on", "off"] if on is None else ["off"] if on else ["on"]
+    form = '<form method="post" action="{}">{}</form>'.format(
+        html.escape(f"/{ACCESS_KEY}/coffee", quote=True),
+        "".join(
+            '<button name="coffee" value="{}"{}>{}</button>'.format(c, ' class="cur"' if on else "", html.escape(T["turn_" + c]))
+            for c in choices
+        ),
+    )
     return '<section>\n<h2>{}</h2>\n<p class="current">{}</p>\n{}\n{}\n</section>'.format(
         html.escape(T["coffee"]),
         html.escape(status),

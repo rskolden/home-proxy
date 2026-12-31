@@ -181,8 +181,9 @@ class Servers(unittest.TestCase):
         self.assertIn("Turn off", page)
         self.push_coffee({"on": None, "until": None})
         page = request(self.page)[1]
-        self.assertIn("Not reachable", page)
-        self.assertNotIn('name="coffee"', page)
+        self.assertIn("State unknown", page)
+        self.assertIn("Turn on", page)
+        self.assertIn("Turn off", page)
 
     def test_coffee_button_waits_for_home_assistant(self):
         self.push_coffee({"on": False, "until": None})

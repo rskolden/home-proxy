@@ -154,7 +154,7 @@ Run the second one once so the page gets the current values. Then open `https://
 | 8099 | `GET /<key>/state` | `{"state", "options", "previous", "changed", "coffee"}` (`changed` in unix seconds) |
 | 8099 | `POST /<key>/set` with `option` (form field or JSON) | 303 to the page, or JSON `{"ok": ...}` |
 | 8099 | `POST /<key>/coffee` with `coffee` = `on` or `off` (form field or JSON) | The same. Waits up to 3 s for Home Assistant to confirm, otherwise 202. |
-| 8098 | `POST /push` with header `X-Push-Key` and `{"state": "...", "options": [...], "coffee": {"on": true, "until": 1767189600}}` | 204. `coffee` is optional; `on` is `null` when the switch is unreachable, `until` is when the timer ends (unix seconds) or `null`. |
+| 8098 | `POST /push` with header `X-Push-Key` and `{"state": "...", "options": [...], "coffee": {"on": true, "until": 1767189600}}` | 204. `coffee` is optional; `on` is `null` when the state is unknown (the page then shows both buttons), `until` is when the timer ends (unix seconds) or `null`. |
 
 ## Security
 
